@@ -1,4 +1,4 @@
-setwd("/Users/fauvevereecke/Desktop/1 MA/SEM 1/Large Scale Analysis of Biomedical Data/project")
+setwd("/Users/sofiamiranda/Desktop/R_Studio_Data/Group Project/data")
 library(tidyverse)
 library(edgeR)
 library(limma)
@@ -98,3 +98,6 @@ export(colnames(logcpm_4),        "alle")   # male + female samen
 # Controle
 c(female = length(female_ids), male = length(male_ids), alle = ncol(logcpm_4))
 
+dir.create("results", showWarnings = FALSE)
+saveRDS(list(logcpm = logcpm_dlpfc, meta = meta_dlpfc),
+        "results/preprocessed_GSE80655.rds")
