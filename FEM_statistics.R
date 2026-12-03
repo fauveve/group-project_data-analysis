@@ -32,11 +32,9 @@ meta <- read.csv("meta_4genen_female.csv", stringsAsFactors = FALSE)
 
 stopifnot(all(c(gene_x, gene_y) %in% rownames(expr)))
 
-df <- data.frame(description = colnames(expr),
-                 x = as.numeric(expr[gene_x, ]),
-                 y = as.numeric(expr[gene_y, ])) %>%
-  left_join(meta, by = "description") %>%
-  mutate(diagnosis = factor(diagnosis))
+df <- data.frame(description = colnames(expr), x = as.numeric(expr[gene_x, ]), y = as.numeric(expr[gene_y, ])) %>%
+      left_join(meta, by = "description") %>%
+      mutate(diagnosis = factor(diagnosis))
 
 if (!is.null(ref_level)) df$diagnosis <- relevel(df$diagnosis, ref = ref_level)
 
@@ -72,6 +70,7 @@ ggsave(paste0("scatter_", label, ".png"), p_scatter, width = 7, height = 5, dpi 
 ggsave(paste0("scatter_by_diagnosis_", label, ".png"), p_scatter_facet, width = 9, height = 6, dpi = 300)
 
 # ---- 3. Does the GAD1-SST association differ by diagnosis? ----
+df$diagnosis <- relevel(factor(df$diagnosis), ref = "Control")
 cov_term <- if (length(covariates) > 0) paste("+", paste(covariates, collapse = "+")) else ""
 m0 <- lm(as.formula(paste("y ~ x + diagnosis", cov_term)), data = df)   # common slope
 m1 <- lm(as.formula(paste("y ~ x * diagnosis", cov_term)), data = df)   # slope per diagnosis
