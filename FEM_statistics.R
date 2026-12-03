@@ -12,7 +12,7 @@
 
 library(tidyverse)
 
-setwd("C:/Users/karen/Documents/Ugent/Academiejaar 26-27/Semester 1/Large scale analysis/project/DATA")
+setwd("/Users/fauvevereecke/Desktop/1 MA/SEM 1/Large Scale Analysis of Biomedical Data/project")
 
 # ---------------- SETTINGS ----------------
 gene_x <- "GAD1"      # must match the rownames in the exported file
@@ -24,8 +24,12 @@ tag   <- "vrouwen"
 # ------------------------------------------
 
 # ---- 1. Load data ----
-expr <- read.csv(paste0("logcpm_4genen_female", tag, ".csv"), row.names = 1, check.names = FALSE)
-meta <- read.csv(paste0("meta_4genen_female", tag, ".csv"), stringsAsFactors = FALSE)
+
+expr <- read.csv("logcpm_4genen_female.csv", row.names = 1, check.names = FALSE)
+genen <- c(GAD1 = "ENSG00000128683", SST  = "ENSG00000157005")
+expr <- expr[genen, , drop = FALSE]; rownames(expr) <- names(genen)
+meta <- read.csv("meta_4genen_female.csv", stringsAsFactors = FALSE)
+
 stopifnot(all(c(gene_x, gene_y) %in% rownames(expr)))
 
 df <- data.frame(description = colnames(expr),
@@ -33,6 +37,7 @@ df <- data.frame(description = colnames(expr),
                  y = as.numeric(expr[gene_y, ])) %>%
   left_join(meta, by = "description") %>%
   mutate(diagnosis = factor(diagnosis))
+
 if (!is.null(ref_level)) df$diagnosis <- relevel(df$diagnosis, ref = ref_level)
 
 cat("Samples per diagnosis (", label, "):\n")
@@ -41,13 +46,14 @@ print(table(df$diagnosis))
 # ---- 2. Plots ----
 p_box <- df %>%
   pivot_longer(c(x, y), names_to = "gene", values_to = "logCPM") %>%
-  mutate(gene = recode(gene, x = gene_x, y = gene_y)) %>%
+  mutate(gene = dplyr::recode(gene, x = "GAD1", y = "SST")) %>%
   ggplot(aes(diagnosis, logCPM, fill = diagnosis)) +
   geom_boxplot(outlier.shape = NA, alpha = 0.6) +
   geom_jitter(width = 0.15, size = 1.2) +
   facet_wrap(~gene, scales = "free_y") +
   theme_bw() + theme(legend.position = "none") +
   labs(title = paste("DLPFC expression -", label))
+p_box
 
 p_scatter <- ggplot(df, aes(x, y, colour = diagnosis)) +
   geom_point(alpha = 0.7, size = 2) +
@@ -55,8 +61,10 @@ p_scatter <- ggplot(df, aes(x, y, colour = diagnosis)) +
   theme_bw() +
   labs(title = paste(gene_x, "vs", gene_y, "-", label),
        x = paste(gene_x, "(logCPM)"), y = paste(gene_y, "(logCPM)"))
+p_scatter
 
 p_scatter_facet <- p_scatter + facet_wrap(~diagnosis) + theme(legend.position = "none")
+p_scatter_facet
 
 print(p_box); print(p_scatter); print(p_scatter_facet)
 ggsave(paste0("boxplot_", label, ".png"), p_box, width = 8, height = 5, dpi = 300)
