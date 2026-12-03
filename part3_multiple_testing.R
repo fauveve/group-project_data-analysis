@@ -35,6 +35,7 @@ dir.create(out_dir, showWarnings = FALSE)
 region      <- "AnCg"
 case_group  <- "Schizophrenia"
 ctrl_group  <- "Control"
+
 fdr_cutoff  <- 0.05
 
 # ---- 1. Load data -----------------------------------------------------------
@@ -97,49 +98,146 @@ cat("\nGenes before filtering:", n_start,
     "\nGenes after filtering :", nrow(cnt_f),
     "\n  => number of features tested:", nrow(cnt_f), "\n")
 
-# ---- 4. Quick QC: PCA on variance-stabilised data ---------------------------
-dds <- DESeqDataSetFromMatrix(
-  countData = cnt_f,
-  colData   = meta_sub,
-  design    = ~ age + PMI + brain_pH + sex + diagnosis
-)
+# ---- 3b. Gene symbols + sample-level QC proxies for alignment/RNA quality ----
+# The paper adjusted for the % of uniquely aligned reads (PRUA, from the STAR logs).
+# That metric is NOT in the GEO files, so we derive proxies from the count matrix.
+# They are computed on ALL genes (before filtering) and use NO diagnosis information.
 
-vsd <- vst(dds, blind = TRUE)        # blind = TRUE: transformation ignores design
+# Gene symbols for all genes (also reused for the results table in section 6)
+sym_all <- tryCatch(
+  AnnotationDbi::mapIds(org.Hs.eg.db::org.Hs.eg.db,
+                        keys = sub("\\..*$", "", rownames(cnt)),   # strip version if any
+                        keytype = "ENSEMBL", column = "SYMBOL", multiVals = "first"),
+  error = function(e) {
+    message("Gene symbol mapping failed (install org.Hs.eg.db): ", e$message)
+    rep(NA_character_, nrow(cnt))
+  })
+sym_all <- setNames(unname(sym_all), rownames(cnt))
+
+is_mito <- !is.na(sym_all) & startsWith(sym_all, "MT-")
+cat("\nMitochondrial genes found in count matrix:", sum(is_mito), "\n")
+if (sum(is_mito) == 0) warning("No MT- genes found: pct_mito will be 0 for all samples.")
+
+stopifnot(identical(colnames(cnt), rownames(meta_sub)))
+meta_sub$pct_mito <- 100 * colSums(cnt[is_mito, , drop = FALSE]) / colSums(cnt)  # % reads on MT genes
+meta_sub$n_genes  <- colSums(cnt > 0)                                            # genes with >= 1 read
+meta_sub$log_lib  <- log10(colSums(cnt))                                         # sequencing depth
+
+cat("\nQC proxies per diagnosis group (median):\n")
+print(meta_sub %>% group_by(diagnosis) %>%
+        summarise(pct_mito = median(pct_mito), n_genes = median(n_genes),
+                  log_lib = median(log_lib)))
+# ---- 4. QC: does the main axis of variation reflect biology or a technical factor? ----
+dds_qc <- DESeqDataSetFromMatrix(countData = cnt_f, colData = meta_sub, design = ~ 1)
+vsd    <- vst(dds_qc, blind = TRUE)      # blind = TRUE: transformation ignores diagnosis
 
 pca <- prcomp(t(assay(vsd)))
-pca_df <- data.frame(pca$x[, 1:2], meta_sub)
 pve <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+qc_df <- data.frame(PC1 = pca$x[, 1], PC2 = pca$x[, 2], PC3 = pca$x[, 3], meta_sub)
 
-p_pca <- ggplot(pca_df, aes(PC1, PC2, colour = diagnosis)) +
-  geom_point(size = 2.5) +
+# Spearman correlation of PC1-3 with candidate covariates (same |rho| > 0.5 rule as the paper)
+covs <- c("age", "PMI", "brain_pH", "pct_mito", "n_genes", "log_lib")
+cor_tab <- sapply(c("PC1", "PC2", "PC3"), function(pc)
+  sapply(covs, function(v) cor(qc_df[[pc]], qc_df[[v]], method = "spearman")))
+cat("\nSpearman correlation of PCs with covariates:\n"); print(round(cor_tab, 2))
+write.csv(round(cor_tab, 3), file.path(out_dir, "PC_covariate_correlations.csv"))
+
+cat("\nDo the PCs separate the diagnosis groups? (Wilcoxon p)\n")
+print(sapply(c("PC1", "PC2", "PC3"), function(pc)
+  signif(wilcox.test(qc_df[[pc]] ~ qc_df$diagnosis)$p.value, 3)))
+
+# Choose QC covariates for the model: proxies with |rho| > 0.5 against any of PC1-3
+# (max 2, to protect the degrees of freedom: only ~47 samples).
+qc_candidates <- c("pct_mito", "n_genes", "log_lib")
+rho_max <- sapply(qc_candidates, function(v) max(abs(cor_tab[v, ])))
+qc_covariates <- as.character(names(head(sort(rho_max[rho_max > 0.5], decreasing = TRUE), 2)))
+
+# Manual override if you prefer to decide yourself (e.g. c("pct_mito") or character(0)):
+qc_covariates_override <- NULL
+if (!is.null(qc_covariates_override)) qc_covariates <- qc_covariates_override
+
+cat("\nQC covariates added to the model:",
+    ifelse(length(qc_covariates) == 0, "none", paste(qc_covariates, collapse = ", ")), "\n")
+if (length(qc_covariates) == 2)
+  cat("Correlation between the two QC covariates (rho):",
+      round(cor(meta_sub[[qc_covariates[1]]], meta_sub[[qc_covariates[2]]], method = "spearman"), 2), "\n")
+
+# QC plots
+p_pca <- ggplot(qc_df, aes(PC1, PC2, colour = diagnosis, shape = sex)) +
+  geom_point(size = 2.8, alpha = 0.85) +
+  scale_colour_manual(values = c("Control" = "#0072B2", "Schizophrenia" = "#D55E00")) +
   labs(x = paste0("PC1 (", pve[1], "%)"), y = paste0("PC2 (", pve[2], "%)"),
-       title = paste("PCA -", region)) +
-  theme_bw()
-ggsave(file.path(out_dir, "pca_QC.png"), p_pca, width = 6, height = 4.5, dpi = 300)
+       colour = "Diagnosis", shape = "Sex",
+       title = "PCA of variance-stabilised expression, AnCg") +
+  theme_bw(base_size = 12)
+ggsave(file.path(out_dir, "pca_diagnosis.png"), p_pca, width = 6.5, height = 4.8, dpi = 300)
 
-# ---- 5. Per-gene model + test ----------------------------------------------
+p_qc <- qc_df %>%
+  pivot_longer(all_of(covs), names_to = "covariate", values_to = "value") %>%
+  ggplot(aes(value, PC1, colour = diagnosis)) +
+  geom_point(alpha = 0.8) +
+  geom_smooth(aes(group = 1), method = "lm", se = FALSE, colour = "grey30", linewidth = 0.6) +
+  facet_wrap(~covariate, scales = "free_x", nrow = 1) +
+  scale_colour_manual(values = c("Control" = "#0072B2", "Schizophrenia" = "#D55E00")) +
+  labs(x = NULL, y = paste0("PC1 (", pve[1], "%)"), colour = "Diagnosis") +
+  theme_bw(base_size = 11) + theme(legend.position = "bottom")
+ggsave(file.path(out_dir, "pca_PC1_vs_covariates.png"), p_qc, width = 13, height = 3.8, dpi = 300)
+
+# ---- 5. Per-gene model + test (base model vs QC-adjusted model) -------------
 # Negative binomial GLM per gene; Wald test on the diagnosis coefficient.
-# Covariates (age, PMI, pH, sex) are adjusted for in every gene's model.
-# Standardise continuous covariates for numerical stability
-colData(dds)$age      <- as.numeric(scale(colData(dds)$age))
-colData(dds)$PMI      <- as.numeric(scale(colData(dds)$PMI))
-colData(dds)$brain_pH <- as.numeric(scale(colData(dds)$brain_pH))
+# Continuous covariates are standardised (mean 0, sd 1) for numerical stability.
+cov_df <- meta_sub
+for (v in c("age", "PMI", "brain_pH", qc_covariates)) cov_df[[v]] <- as.numeric(scale(cov_df[[v]]))
 
-dds <- DESeq(dds)
-# Note: results() also flags extreme-count outliers via Cook's distance (padj = NA);
-# those genes are counted as tested in n_tested only if they have a p-value.
+run_de <- function(covariates) {
+  design_f <- reformulate(c(covariates, "sex", "diagnosis"))      # diagnosis last
+  cat("\nFitting model:", deparse(design_f), "\n")
+  d <- DESeqDataSetFromMatrix(countData = cnt_f, colData = cov_df, design = design_f)
+  d <- DESeq(d, quiet = TRUE)
+  # independentFiltering = FALSE: we already filtered, so DESeq2 must not drop more genes.
+  # Multiple-testing correction = Benjamini-Hochberg.
+  r <- results(d, contrast = c("diagnosis", case_group, ctrl_group),
+               alpha = fdr_cutoff, independentFiltering = FALSE, pAdjustMethod = "BH")
+  as.data.frame(r) %>% rownames_to_column("gene_id") %>% arrange(pvalue)
+}
 
-# independentFiltering = FALSE: we already filtered, so we do not let DESeq2
-# drop additional genes. Multiple-testing correction = Benjamini-Hochberg.
-res <- results(dds,
-               contrast = c("diagnosis", case_group, ctrl_group),
-               alpha = fdr_cutoff,
-               independentFiltering = FALSE,
-               pAdjustMethod = "BH")
+res_base <- run_de(c("age", "PMI", "brain_pH"))                    # paper covariates, minus PRUA
+res_adj  <- run_de(c("age", "PMI", "brain_pH", qc_covariates))     # + QC proxies (PRIMARY model)
 
-res_df <- as.data.frame(res) %>%
-  rownames_to_column("gene_id") %>%
-  arrange(pvalue)
+# Sensitivity analysis: how much do the conclusions depend on the QC adjustment?
+cmp <- inner_join(
+  res_base %>% select(gene_id, lfc_base = log2FoldChange, p_base = pvalue, padj_base = padj),
+  res_adj  %>% select(gene_id, lfc_adj  = log2FoldChange, p_adj  = pvalue, padj_adj  = padj),
+  by = "gene_id")
+sig_b <- cmp$gene_id[which(cmp$padj_base < fdr_cutoff)]
+sig_a <- cmp$gene_id[which(cmp$padj_adj  < fdr_cutoff)]
+sens <- tibble(
+  `genes FDR<0.05, base model`     = length(sig_b),
+  `genes FDR<0.05, adjusted model` = length(sig_a),
+  `overlap`                        = length(intersect(sig_a, sig_b)),
+  `Spearman rho of log2FC (all genes)` = round(cor(cmp$lfc_base, cmp$lfc_adj, method = "spearman"), 3),
+  `raw p<0.05, base`               = sum(cmp$p_base < 0.05, na.rm = TRUE),
+  `raw p<0.05, adjusted`           = sum(cmp$p_adj  < 0.05, na.rm = TRUE))
+cat("\n=== Sensitivity analysis: base vs QC-adjusted model ===\n"); print(as.data.frame(t(sens)))
+write.csv(as.data.frame(t(sens)), file.path(out_dir, "sensitivity_base_vs_adjusted.csv"))
+
+p_sens <- cmp %>%
+  mutate(group = case_when(padj_base < fdr_cutoff & padj_adj < fdr_cutoff ~ "Significant in both",
+                           padj_base < fdr_cutoff ~ "Base model only",
+                           padj_adj  < fdr_cutoff ~ "Adjusted model only",
+                           TRUE ~ "Not significant")) %>%
+  ggplot(aes(lfc_base, lfc_adj, colour = group)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_point(alpha = 0.6, size = 1) +
+  scale_colour_manual(values = c("Significant in both" = "#009E73", "Base model only" = "#E69F00",
+                                 "Adjusted model only" = "#CC79A7", "Not significant" = "grey80")) +
+  labs(x = expression(log[2]~FC~"(base model)"), y = expression(log[2]~FC~"(QC-adjusted model)"),
+       colour = NULL) +
+  theme_bw(base_size = 12) + theme(legend.position = "bottom")
+ggsave(file.path(out_dir, "sensitivity_log2FC.png"), p_sens, width = 6, height = 5.5, dpi = 300)
+
+# The adjusted model is the primary result used for all downstream tables/plots
+res_df <- res_adj
 
 # ---- 6. Gene symbols (optional, needs internet-free local annotation pkg) ---
 res_df$symbol <- tryCatch({
@@ -187,8 +285,7 @@ p_hist <- ggplot(res_df, aes(pvalue)) +
   theme_bw()
 ggsave(file.path(out_dir, "pvalue_histogram.png"), p_hist, width = 5, height = 4, dpi = 300)
 
-# 8b. Volcano plot (publication version)
-
+# 8b. Volcano plot
 # 1. classify each gene
 res_df <- res_df %>%
   mutate(status = case_when(
@@ -228,7 +325,6 @@ p_volc <- ggplot(filter(res_df, !is.na(pvalue)),
   theme(legend.position = "bottom")
 ggsave(file.path(out_dir, "volcano.png"), p_volc, width = 6.5, height = 5.2, dpi = 300)
 
-
 # 8c. Heatmap of the top 30 genes ranked by raw p-value (same order as by adjusted p)
 n_top <- 30
 top_genes <- res_df %>% filter(!is.na(pvalue)) %>% slice_min(pvalue, n = n_top)
@@ -245,3 +341,4 @@ dev.off()
 
 cat("\nDone. Outputs written to:", normalizePath(out_dir), "\n")
 sessionInfo()
+
