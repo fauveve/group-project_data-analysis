@@ -187,28 +187,47 @@ p_hist <- ggplot(res_df, aes(pvalue)) +
   theme_bw()
 ggsave(file.path(out_dir, "pvalue_histogram.png"), p_hist, width = 5, height = 4, dpi = 300)
 
-# 8b. Volcano plot
+# 8b. Volcano plot (publication version)
+
+# 1. classify each gene
 res_df <- res_df %>%
   mutate(status = case_when(
     !is.na(padj) & padj < fdr_cutoff & log2FoldChange > 0 ~ "Up in SZ",
     !is.na(padj) & padj < fdr_cutoff & log2FoldChange < 0 ~ "Down in SZ",
     TRUE ~ "Not significant"))
 
-top_lab <- res_df %>% filter(!is.na(pvalue)) %>% slice_min(pvalue, n = 10)
+# 2. turn it into a factor with counts in the legend labels
+res_df$status <- factor(res_df$status,
+                        levels = c("Up in SZ", "Down in SZ", "Not significant"),
+                        labels = c(paste0("Up in SZ (n = ", n_up, ")"),
+                                   paste0("Down in SZ (n = ", n_down, ")"),
+                                   "Not significant"))
 
-p_volc <- ggplot(res_df %>% filter(!is.na(pvalue)),
+# 3. raw p-value that corresponds to the FDR 5% cutoff (for the dashed line)
+p_thr <- max(res_df$pvalue[res_df$padj < fdr_cutoff], na.rm = TRUE)
+
+# 4. label the top 5 up and top 5 down genes that have a gene symbol
+lab_df <- res_df %>%
+  filter(!is.na(padj), padj < fdr_cutoff, !is.na(symbol)) %>%
+  group_by(direction = sign(log2FoldChange)) %>%
+  slice_min(pvalue, n = 5) %>%
+  ungroup()
+
+p_volc <- ggplot(filter(res_df, !is.na(pvalue)),
                  aes(log2FoldChange, -log10(pvalue), colour = status)) +
-  geom_point(alpha = 0.6, size = 1) +
-  scale_colour_manual(values = c("Up in SZ" = "firebrick",
-                                 "Down in SZ" = "steelblue",
-                                 "Not significant" = "grey70")) +
-  geom_text_repel(data = top_lab, aes(label = label), size = 3,
-                  colour = "black", max.overlaps = Inf) +
-  labs(x = "log2 fold change (SZ vs Control)", y = "-log10(raw p-value)",
+  geom_point(alpha = 0.6, size = 1.2) +
+  geom_hline(yintercept = -log10(p_thr), linetype = "dashed", colour = "grey30") +
+  geom_text_repel(data = lab_df, aes(label = symbol), colour = "black",
+                  size = 3.5, max.overlaps = Inf, box.padding = 0.6) +
+  scale_colour_manual(values = c("#D55E00", "#0072B2", "grey75")) +
+  labs(x = expression(log[2]~"fold change (SZ vs control)"),
+       y = expression(-log[10]~"(raw p-value)"),
        colour = NULL,
-       title = paste0("SZ vs Control, ", region, " (FDR < ", fdr_cutoff, ")")) +
-  theme_bw()
-ggsave(file.path(out_dir, "volcano.png"), p_volc, width = 6.5, height = 5, dpi = 300)
+       title = "Differential expression in the anterior cingulate cortex") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+ggsave(file.path(out_dir, "volcano.png"), p_volc, width = 6.5, height = 5.2, dpi = 300)
+
 
 # 8c. Heatmap of the top 30 genes ranked by raw p-value (same order as by adjusted p)
 n_top <- 30
