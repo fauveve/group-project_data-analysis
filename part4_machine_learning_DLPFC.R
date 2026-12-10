@@ -11,17 +11,13 @@
 #   5. Scores every model on the test samples it has never seen
 #   6. Checks the result is not just luck (repeated splits and
 #      a version trained on scrambled answers)
-#
-# NOTE: written without access to the real data and not yet run.
-#       The first time, run it line by line (Cmd/Ctrl + Enter)
-#       and look at what each step prints.
 # ============================================================
 
 # ---- BEFORE YOU RUN ------------------------------------------------------
 # 1) Add these lines to the END of preprocessing_1.R and run that script:
 #     dir.create("results", showWarnings = FALSE)
 #      saveRDS(list(logcpm = logcpm_dlpfc, meta = meta_dlpfc),
-              "results/preprocessed_GSE80655.rds")
+#              "results/preprocessed_GSE80655.rds")
 # 2) Install the packages once (type this in the console):
 #      install.packages(c("tidyverse", "glmnet", "ranger", "pROC", "caret"))
 # 3) Optional, for gene NAMES instead of ENSG codes in the results:
@@ -29,7 +25,7 @@
 # 4) Open the RStudio Project of this folder, so R works in the right folder
 #    (no setwd() needed).
 # ---------------------------------------------------------------------------
-setwd("/Users/fauvevereecke/Desktop/1 MA/SEM 1/Large Scale Analysis of Biomedical Data/project")
+setwd("/Users/sofiamiranda/Desktop/R_Studio_Data/Group Project/data" )
 
 library(tidyverse)
 library(glmnet)   # logistic regression that also picks useful genes
@@ -200,11 +196,25 @@ evaluate <- function(prob, truth, model_name, threshold = 0.5) {
              balanced_accuracy = (sens + spec) / 2, F1 = f1)
 }
 
-# The full elastic net pipeline in one go (used for the repeated splits)
-run_enet <- function(Xtr, ytr, Xte, n_var, seed = 1) {
-  d <- prepare_data(Xtr, Xte, n_var)
-  m <- fit_enet(d$Ztr, ytr, seed = seed)
-  predict_enet(m, d$Zte)
+# Pick the k best genes: rank the genes with the elastic net (train samples only),
+# at a penalty strength where at least k genes are active.
+select_top_genes <- function(m, k = 10) {
+  gf  <- m$fit$glmnet.fit
+  lam <- gf$lambda[which(gf$df >= k)[1]]
+  if (is.na(lam)) lam <- min(gf$lambda)
+  ranked <- get_coefs(m, lam)
+  list(ranked = ranked, genes = ranked$ensembl_id[seq_len(min(k, nrow(ranked)))])
+}
+
+# Model D in one go: ordinary (unpenalised) logistic regression on the top-k genes.
+# m = an elastic net fitted on the training samples (it only ranks the genes).
+top_genes_model <- function(m, Ztr, ytr, Zte, k = 10) {
+  sel   <- select_top_genes(m, k)
+  df_tr <- data.frame(Ztr[, sel$genes, drop = FALSE], label = ytr, check.names = FALSE)
+  fit_k <- suppressWarnings(glm(label ~ ., data = df_tr, family = binomial))
+  prob  <- suppressWarnings(predict(fit_k, data.frame(Zte[, sel$genes, drop = FALSE],
+                                                      check.names = FALSE), type = "response"))
+  list(prob = prob, genes = sel$genes, ranked = sel$ranked)
 }
 
 # ============================================================
@@ -224,22 +234,15 @@ p3
 ggsave("figures/03_scaling.png", p3, width = 8, height = 3.5)
 
 
-# --- Models D: ordinary logistic regression on only the top 10 genes ---
-# Genes are ranked by the size of their elastic net coefficient (train data only).
-gf <- enet$fit$glmnet.fit
-lam_rank <- gf$lambda[which(gf$df >= 10)[1]]    # a setting where >= 10 genes are active
-if (is.na(lam_rank)) lam_rank <- min(gf$lambda)
-co_rank <- get_coefs(enet, lam_rank)
-cat("Genes available for the small models:", nrow(co_rank), "\n")
+# --- Model A: elastic net (now only used to rank and choose the genes; it is not scored) ---
+enet <- fit_enet(d$Ztr, ytr)
+cat("Chosen alpha:", enet$alpha, "\n")
 
-small_model <- function(k) {
-  genes_k <- co_rank$ensembl_id[1:min(k, nrow(co_rank))]
-  df_tr <- data.frame(d$Ztr[, genes_k, drop = FALSE], label = ytr, check.names = FALSE)
-  fit_k <- suppressWarnings(glm(label ~ ., data = df_tr, family = binomial))
-  suppressWarnings(predict(fit_k, data.frame(d$Zte[, genes_k, drop = FALSE],
-                                             check.names = FALSE), type = "response"))
-}
-prob_top10 <- small_model(10)
+# --- Model D: ordinary logistic regression on the top 10 genes ---
+# Genes are ranked by the size of their elastic net coefficient (train data only).
+top10      <- top_genes_model(enet, d$Ztr, ytr, d$Zte, k = 10)
+prob_top10 <- top10$prob
+cat("Top 10 genes:", paste(symbol_lookup(top10$genes), collapse = ", "), "\n")
 
 # --- Model E: random forest (many decision trees that vote) ---
 rf_df <- data.frame(d$Ztr, label = ytr, check.names = FALSE)
@@ -317,12 +320,12 @@ ggsave("figures/05_auc_per_model.png", p5, width = 7, height = 3.5)
 # ============================================================
 # 7. WHICH GENES MATTER?
 # ============================================================
-co_named <- co_min %>% mutate(gene = symbol_lookup(ensembl_id))
+co_named <- top10$ranked %>% mutate(gene = symbol_lookup(ensembl_id))
 write.csv(co_named, "results/enet_coefficients.csv", row.names = FALSE)
 print(head(co_named, 20))
 
 if (nrow(co_named) > 0) {
-  p6 <- co_named %>% slice_head(n = 15) %>%
+  p6 <- co_named %>% slice_head(n = 10) %>%
     ggplot(aes(x = reorder(gene, coef), y = coef, fill = coef > 0)) +
     geom_col(show.legend = FALSE) + coord_flip() +
     labs(x = NULL, y = "Coefficient (positive = higher in schizophrenia)") +
@@ -339,32 +342,61 @@ print(head(rf_imp_df, 15))
 # ============================================================
 # 8. IS THE RESULT STABLE, AND IS IT MORE THAN LUCK?
 # ============================================================
-# (a) One split has only ~14 test samples, so the score is noisy.
+# (a) One split has only ~13 test samples, so the score is noisy.
 #     Repeat with many different random splits and look at the spread.
-#     This can take a minute or two.
+#     Models D, E and F are scored on the SAME splits.
+#     This can take a few minutes.
 set.seed(42)
 rep_res <- t(replicate(n_repeats, {
   i <- createDataPartition(y, p = train_frac, list = FALSE)[, 1]
   get_auc <- function(p) as.numeric(auc(roc(y[-i], p, levels = c("Control", "Schizophrenia"),
                                             direction = "<", quiet = TRUE)))
-  p_gene  <- run_enet(X[i, ], y[i], X[-i, ], n_var, seed = sample.int(1e6, 1))
+  d_i <- prepare_data(X[i, ], X[-i, ], n_var)
+  
+  # Model D: top-10 gene logistic regression (genes chosen on this split's training samples)
+  m_i     <- fit_enet(d_i$Ztr, y[i], seed = sample.int(1e6, 1))
+  p_top10 <- top_genes_model(m_i, d_i$Ztr, y[i], d_i$Zte, k = 10)$prob
+  
+  # Model E: random forest (fixed seed, so it does not disturb the random splits)
+  rf_i <- ranger(dependent.variable.name = "label",
+                 data = data.frame(d_i$Ztr, label = y[i], check.names = FALSE),
+                 probability = TRUE, num.trees = 1000, seed = 42)
+  p_rf <- predict(rf_i, data = data.frame(d_i$Zte, check.names = FALSE))$predictions[, "Schizophrenia"]
+  
+  # Model F: age, PMI, brain pH and sex only (no genes)
   cov_i   <- cbind(covs[i, ], label = y[i])
   fit_cov <- glm(label ~ age + PMI + brain_pH + sex, data = cov_i, family = binomial)
   p_cov   <- predict(fit_cov, covs[-i, ], type = "response")
-  c(genes = get_auc(p_gene), covariates = get_auc(p_cov))
+  
+  c(top10 = get_auc(p_top10), forest = get_auc(p_rf), covariates = get_auc(p_cov))
 }))
-rep_auc     <- rep_res[, "genes"]
-rep_auc_cov <- rep_res[, "covariates"]
-cat("Genes:      mean", round(mean(rep_auc), 3), " sd", round(sd(rep_auc), 3), "\n")
-cat("Covariates: mean", round(mean(rep_auc_cov), 3), " sd", round(sd(rep_auc_cov), 3), "\n")
-cat("Average difference (genes minus covariates):", round(mean(rep_auc - rep_auc_cov), 3), "\n")
+rep_auc_top10 <- rep_res[, "top10"]
+rep_auc_rf    <- rep_res[, "forest"]
+rep_auc_cov   <- rep_res[, "covariates"]
+cat("Model D (top 10 genes): mean", round(mean(rep_auc_top10), 3), " sd", round(sd(rep_auc_top10), 3), "\n")
+cat("Model E (forest):      mean", round(mean(rep_auc_rf), 3),    " sd", round(sd(rep_auc_rf), 3), "\n")
+cat("Model F (covariates):  mean", round(mean(rep_auc_cov), 3),   " sd", round(sd(rep_auc_cov), 3), "\n")
+cat("Average difference (model D minus model F):",
+    round(mean(rep_auc_top10 - rep_auc_cov), 3), "\n")
 
-# (b) Scramble the training labels and run again. If the real AUC is
-#     clearly higher than the scrambled AUCs, the genes carry real signal.
-auc_obs <- mean(rep_auc)
+# Picture 8: all 50 scores per model
+df_rep <- tibble(`Top 10 genes` = rep_auc_top10, `Random forest` = rep_auc_rf,
+                 `Covariates only` = rep_auc_cov) %>%
+  pivot_longer(everything(), names_to = "model", values_to = "AUC")
+p8 <- ggplot(df_rep, aes(model, AUC)) +
+  geom_boxplot(outlier.shape = NA) + geom_jitter(width = 0.1, alpha = 0.4) +
+  geom_hline(yintercept = 0.5, linetype = "dashed") +
+  labs(x = NULL, y = "Test AUC over 50 random splits") + theme_minimal()
+ggsave("figures/08_repeated_split_auc.png", p8, width = 6, height = 4)
+
+# (b) Scramble the training labels and run the WHOLE pipeline again (including the
+#     choice of the 10 genes). If the real average AUC of model D is clearly higher
+#     than the scrambled AUCs, the genes carry real signal.
+auc_obs <- mean(rep_auc_top10)
 perm_auc <- replicate(n_perm, {
-  m <- fit_enet(d$Ztr, sample(ytr), seed = sample.int(1e6, 1))
-  p <- predict_enet(m, d$Zte)
+  ytr_perm <- sample(ytr)
+  m <- fit_enet(d$Ztr, ytr_perm, seed = sample.int(1e6, 1))
+  p <- top_genes_model(m, d$Ztr, ytr_perm, d$Zte, k = 10)$prob
   as.numeric(auc(roc(yte, p, levels = c("Control", "Schizophrenia"),
                      direction = "<", quiet = TRUE)))
 })
@@ -377,13 +409,12 @@ p7 <- ggplot(data.frame(auc = perm_auc), aes(auc)) +
   labs(x = "Test AUC with scrambled labels (red line = real model)", y = "Count") +
   theme_minimal()
 ggsave("figures/07_permutation_auc.png", p7, width = 6, height = 4)
-
 # ============================================================
 # 9. HOW TO READ THE RESULTS (for the report)
 # ============================================================
 # - AUC: 0.5 = coin flip, 1.0 = perfect. Report TEST scores only.
 # - Sensitivity = share of patients found; specificity = share of controls found.
-# - With ~14 test samples the numbers jump around: report the repeated-split
+# - With ~13 test samples the numbers jump around: report the repeated-split
 #   mean and spread, not just one score.
 # - Compare with the covariates-only model and the scrambled-label runs.
 # - Limitations to mention: very small sample; the log CPM values and the
