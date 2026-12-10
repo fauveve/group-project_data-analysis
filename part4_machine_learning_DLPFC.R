@@ -326,14 +326,22 @@ print(head(rf_imp_df, 15))
 # (a) One split has only ~14 test samples, so the score is noisy.
 #     Repeat with many different random splits and look at the spread.
 #     This can take a minute or two.
-rep_auc <- replicate(n_repeats, {
+set.seed(42)
+rep_res <- t(replicate(n_repeats, {
   i <- createDataPartition(y, p = train_frac, list = FALSE)[, 1]
-  p <- run_enet(X[i, ], y[i], X[-i, ], n_var, seed = sample.int(1e6, 1))
-  as.numeric(auc(roc(y[-i], p, levels = c("Control", "Schizophrenia"),
-                     direction = "<", quiet = TRUE)))
-})
-cat("Repeated-split AUC: mean", round(mean(rep_auc), 3),
-    " sd", round(sd(rep_auc), 3), "\n")
+  get_auc <- function(p) as.numeric(auc(roc(y[-i], p, levels = c("Control", "Schizophrenia"),
+                                            direction = "<", quiet = TRUE)))
+  p_gene  <- run_enet(X[i, ], y[i], X[-i, ], n_var, seed = sample.int(1e6, 1))
+  cov_i   <- cbind(covs[i, ], label = y[i])
+  fit_cov <- glm(label ~ age + PMI + brain_pH + sex, data = cov_i, family = binomial)
+  p_cov   <- predict(fit_cov, covs[-i, ], type = "response")
+  c(genes = get_auc(p_gene), covariates = get_auc(p_cov))
+}))
+rep_auc     <- rep_res[, "genes"]
+rep_auc_cov <- rep_res[, "covariates"]
+cat("Genes:      mean", round(mean(rep_auc), 3), " sd", round(sd(rep_auc), 3), "\n")
+cat("Covariates: mean", round(mean(rep_auc_cov), 3), " sd", round(sd(rep_auc_cov), 3), "\n")
+cat("Average difference (genes minus covariates):", round(mean(rep_auc - rep_auc_cov), 3), "\n")
 
 # (b) Scramble the training labels and run again. If the real AUC is
 #     clearly higher than the scrambled AUCs, the genes carry real signal.
