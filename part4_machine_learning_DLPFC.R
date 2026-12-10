@@ -19,9 +19,9 @@
 
 # ---- BEFORE YOU RUN ------------------------------------------------------
 # 1) Add these lines to the END of preprocessing_1.R and run that script:
-#      dir.create("results", showWarnings = FALSE)
+#     dir.create("results", showWarnings = FALSE)
 #      saveRDS(list(logcpm = logcpm_dlpfc, meta = meta_dlpfc),
-#              "results/preprocessed_GSE80655.rds")
+              "results/preprocessed_GSE80655.rds")
 # 2) Install the packages once (type this in the console):
 #      install.packages(c("tidyverse", "glmnet", "ranger", "pROC", "caret"))
 # 3) Optional, for gene NAMES instead of ENSG codes in the results:
@@ -29,6 +29,7 @@
 # 4) Open the RStudio Project of this folder, so R works in the right folder
 #    (no setwd() needed).
 # ---------------------------------------------------------------------------
+setwd("/Users/fauvevereecke/Desktop/1 MA/SEM 1/Large Scale Analysis of Biomedical Data/project")
 
 library(tidyverse)
 library(glmnet)   # logistic regression that also picks useful genes
@@ -56,7 +57,7 @@ if (!file.exists("results/preprocessed_GSE80655.rds"))
 obj    <- readRDS("results/preprocessed_GSE80655.rds")
 logcpm <- obj$logcpm   # gene values: rows = genes, columns = samples
 meta   <- obj$meta     # facts about each sample: one row per sample
-
+ncol(logcpm)
 # Safety check: the samples must be in the same order in both tables,
 # otherwise a sample could get another sample's diagnosis.
 stopifnot(identical(colnames(logcpm), meta$description))
@@ -66,14 +67,16 @@ print(table(meta$diagnosis))   # check the exact spelling of the diagnosis label
 # Keep: DLPFC samples, schizophrenia or control, with no missing age/PMI/pH/sex
 keep <- meta$brain_region %in% "DLPFC" &
         meta$diagnosis %in% c("Control", "Schizophrenia") &
-        complete.cases(meta[, c("age", "PMI", "brain_pH", "sex")])
+        complete.cases(meta[, c("age", "PMI", "brain_pH", "sex")])    # also "brain_pH"? 
 stopifnot(sum(keep) > 0)
 
 meta_sel   <- meta[keep, ]
-logcpm_sel <- logcpm[, keep]
-
-# Drop genes that are barely active (decided without looking at diagnosis)
+print(table(meta_sel$diagnosis))  
+logcpm_sel <- logcpm[, keep] 
+ncol(logcpm_sel)
+# Drop genes that are barely active (decided without looking at diagnosis): 
 expressed  <- rowMeans(logcpm_sel) > min_logcpm
+expressed
 logcpm_sel <- logcpm_sel[expressed, ]
 cat("Genes kept:", nrow(logcpm_sel), "of", nrow(logcpm), "\n")
 
@@ -98,6 +101,7 @@ p1 <- ggplot(df_box, aes(x = sample, y = value, fill = diagnosis)) +
   geom_boxplot(outlier.size = 0.2) +
   labs(x = "Sample", y = "Gene expression (log2 CPM)", fill = "Diagnosis") +
   theme_minimal() + theme(axis.text.x = element_blank())
+p1
 ggsave("figures/01_expression_per_sample.png", p1, width = 8, height = 4)
 
 # Picture 2: PCA = a 2D map of the samples. Do they separate by diagnosis?
@@ -112,6 +116,7 @@ p2 <- ggplot(df_pca, aes(PC1, PC2, colour = diagnosis, shape = sex)) +
        y = paste0("PC2 (", pve[2], "% of variance)"),
        colour = "Diagnosis", shape = "Sex") +
   theme_minimal()
+p2
 ggsave("figures/02_pca_diagnosis_sex.png", p2, width = 6, height = 4.5)
 
 # ============================================================
@@ -215,21 +220,11 @@ df_scale <- bind_rows(
 p3 <- ggplot(df_scale, aes(value)) +
   geom_density(fill = "grey70") + facet_wrap(~stage, scales = "free") +
   labs(x = "Gene value", y = "Density") + theme_minimal()
+p3
 ggsave("figures/03_scaling.png", p3, width = 8, height = 3.5)
 
-# --- Model A: elastic net logistic regression (main model) ---
-enet <- fit_enet(d$Ztr, ytr)
-cat("Chosen alpha:", enet$alpha, "\n")
-prob_enet <- predict_enet(enet, d$Zte, "lambda.min")
 
-# --- Model B: the same, but stricter, so it uses FEWER genes ---
-prob_enet_sparse <- predict_enet(enet, d$Zte, "lambda.1se")
-
-co_min <- get_coefs(enet, "lambda.min")
-co_1se <- get_coefs(enet, "lambda.1se")
-cat("Genes used - main model:", nrow(co_min), " sparse model:", nrow(co_1se), "\n")
-
-# --- Models C and D: ordinary logistic regression on only the top 5 / top 10 genes ---
+# --- Models D: ordinary logistic regression on only the top 10 genes ---
 # Genes are ranked by the size of their elastic net coefficient (train data only).
 gf <- enet$fit$glmnet.fit
 lam_rank <- gf$lambda[which(gf$df >= 10)[1]]    # a setting where >= 10 genes are active
@@ -244,7 +239,6 @@ small_model <- function(k) {
   suppressWarnings(predict(fit_k, data.frame(d$Zte[, genes_k, drop = FALSE],
                                              check.names = FALSE), type = "response"))
 }
-prob_top5  <- small_model(5)
 prob_top10 <- small_model(10)
 
 # --- Model E: random forest (many decision trees that vote) ---
@@ -263,39 +257,61 @@ prob_cov <- predict(glm_cov, covs_te, type = "response")
 # 6. SCORE EVERYTHING ON THE TEST SAMPLES
 # ============================================================
 results <- bind_rows(
-  evaluate(prob_enet,        yte, "Elastic net (main)"),
-  evaluate(prob_enet_sparse, yte, "Elastic net (fewer genes)"),
-  evaluate(prob_top5,        yte, "Logistic regression, top 5 genes"),
   evaluate(prob_top10,       yte, "Logistic regression, top 10 genes"),
   evaluate(prob_rf,          yte, "Random forest"),
   evaluate(prob_cov,         yte, "Covariates only (no genes)")
 )
+results
 print(results %>% mutate(across(where(is.numeric), ~ round(.x, 3))))
 write.csv(results, "results/model_metrics.csv", row.names = FALSE)
 
-# Confusion table of the main model: rows = guess, columns = truth
-pred_enet <- factor(ifelse(prob_enet > 0.5, "Schizophrenia", "Control"), levels = levels(y))
-print(confusionMatrix(pred_enet, yte, positive = "Schizophrenia"))
+# Confusion table for the three models:
+pred_top10 <- factor(ifelse(prob_top10 > 0.5, "Schizophrenia", "Control"), levels = levels(y))
+pred_rf    <- factor(ifelse(prob_rf    > 0.5, "Schizophrenia", "Control"), levels = levels(y))
+pred_cov   <- factor(ifelse(prob_cov   > 0.5, "Schizophrenia", "Control"), levels = levels(y))
+
+cm_df <- bind_rows(
+  as.data.frame(table(Predicted = pred_top10, Truth = yte)) %>% mutate(model = "Top 10 genes"),
+  as.data.frame(table(Predicted = pred_rf,    Truth = yte)) %>% mutate(model = "Random forest"),
+  as.data.frame(table(Predicted = pred_cov,   Truth = yte)) %>% mutate(model = "Covariates only")
+) %>%
+  group_by(model, Truth) %>%
+  mutate(pct = Freq / sum(Freq)) %>%        # share within each true group
+  ungroup() %>%
+  mutate(label = paste0(Freq, "\n(", round(100 * pct), "%)"),
+         model = factor(model, levels = c("Top 10 genes", "Random forest", "Covariates only")))
+
+cm_summary <- cm_df %>%
+  mutate(type = case_when(
+    Predicted == "Schizophrenia" & Truth == "Schizophrenia" ~ "TP",
+    Predicted == "Control"       & Truth == "Control"       ~ "TN",
+    Predicted == "Schizophrenia" & Truth == "Control"       ~ "FP",
+    TRUE                                                    ~ "FN")) %>%
+  select(model, type, Freq) %>%
+  pivot_wider(names_from = type, values_from = Freq) %>%
+  select(model, TP, FN, TN, FP)
+print(cm_summary)
 
 # Picture 4: ROC curves (closer to the top-left corner = better; diagonal = coin flip)
 roc_of <- function(p) roc(yte, p, levels = c("Control", "Schizophrenia"),
                           direction = "<", quiet = TRUE)
-roc_list <- list("Elastic net" = roc_of(prob_enet),
-                 "Elastic net, fewer genes" = roc_of(prob_enet_sparse),
-                 "Top 5 genes" = roc_of(prob_top5),
-                 "Top 10 genes" = roc_of(prob_top10),
+roc_list <- list("Top 10 genes" = roc_of(prob_top10),
                  "Random forest" = roc_of(prob_rf),
                  "Covariates only" = roc_of(prob_cov))
+roc_list
 p4 <- ggroc(roc_list, legacy.axes = TRUE) +
   geom_abline(linetype = "dashed", colour = "grey60") +
   labs(x = "1 - specificity", y = "Sensitivity", colour = "Model") +
   theme_minimal()
+p4
 ggsave("figures/04_roc_curves.png", p4, width = 7, height = 5)
 
 # Picture 5: AUC per model
 p5 <- ggplot(results, aes(x = reorder(model, AUC), y = AUC)) +
   geom_col(fill = "steelblue") + geom_hline(yintercept = 0.5, linetype = "dashed") +
   coord_flip() + labs(x = NULL, y = "Test AUC (0.5 = coin flip)") + theme_minimal()
+p5
+
 ggsave("figures/05_auc_per_model.png", p5, width = 7, height = 3.5)
 
 # ============================================================
